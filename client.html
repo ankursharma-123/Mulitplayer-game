@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Multiplayer Coin Collector</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      color: white;
+    }
+    
+    #container {
+      text-align: center;
+      background: rgba(255, 255, 255, 0.1);
+      padding: 30px;
+      border-radius: 20px;
+      box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.37);
+      backdrop-filter: blur(4px);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+    }
+    
+    h1 {
+      margin-bottom: 20px;
+      text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+    }
+    
+    #gameCanvas {
+      border: 3px solid white;
+      background: #2c3e50;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+      cursor: none;
+      display: block;
+      margin: 0 auto;
+    }
+    
+    #info {
+      margin-top: 20px;
+      display: flex;
+      justify-content: space-around;
+      gap: 20px;
+    }
+    
+    .info-box {
+      background: rgba(255, 255, 255, 0.2);
+      padding: 15px 25px;
+      border-radius: 10px;
+      font-size: 18px;
+      font-weight: bold;
+    }
+    
+    #status {
+      margin-top: 15px;
+      font-size: 16px;
+      color: #ffd700;
+      text-shadow: 1px 1px 2px rgba(0,0,0,0.5);
+    }
+    
+    .controls {
+      margin-top: 20px;
+      font-size: 14px;
+      color: #e0e0e0;
+    }
+    
+    .highlight {
+      color: #ffd700;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <h1>🎮 Multiplayer Coin Collector</h1>
+    <canvas id="gameCanvas" width="800" height="600"></canvas>
+    
+    <div id="info">
+      <div class="info-box">
+        Score: <span id="score" class="highlight">0</span>
+      </div>
+      <div class="info-box">
+        Latency: <span class="highlight">~200ms</span>
+      </div>
+      <div class="info-box">
+        Players: <span id="playerCount" class="highlight">0</span>
+      </div>
+    </div>
+    
+    <div id="status">Connecting to server...</div>
+    
+    <div class="controls">
+      🎯 Use <span class="highlight">ARROW KEYS</span> or <span class="highlight">WASD</span> to move
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreDisplay = document.getElementById('score');
+    const statusDisplay = document.getElementById('status');
+    const playerCountDisplay = document.getElementById('playerCount');
+    
+    const INTERPOLATION_DELAY = 100;
+    const PLAYER_SIZE = 30;
+    const COIN_SIZE = 20;
+    
+    let ws;
+    let localPlayerId = null;
+    let players = new Map();
+    let coins = [];
+    let keys = { up: false, down: false, left: false, right: false };
+    let lastSentInput = null;
+    let gameStarted = false;
+    
+    const colors = [
+      '#3498db', // blue
+      '#e74c3c', // red
+      '#2ecc71', // green
+      '#f39c12', // orange
+      '#9b59b6', // purple
+      '#1abc9c'  // turquoise
+    ];
+    let colorIndex = 0;
+    
+    function getPlayerColor(playerId) {
+      if (!players.has(playerId)) return colors[0];
+      const player = players.get(playerId);
+      if (!player.color) {
+        player.color = colors[colorIndex % colors.length];
+        colorIndex++;
+      }
+      return player.color;
+    }
+    
+    class InterpolatedEntity {
+      constructor(id, x, y, score = 0) {
+        this.id = id;
+        this.x = x;
+        this.y = y;
+        this.score = score;
+        this.targetX = x;
+        this.targetY = y;
+        this.targetScore = score;
+        this.buffer = [];
+        this.renderTime = 0;
+      }
+      
+      addSnapshot(x, y, score, timestamp) {
+        this.buffer.push({ x, y, score, timestamp });
+        
+        if (this.buffer.length > 30) {
+          this.buffer.shift();
+        }
+      }
+      
+      interpolate(currentTime) {
+        const renderTime = currentTime - INTERPOLATION_DELAY;
+        
+        while (this.buffer.length >= 2 && this.buffer[1].timestamp <= renderTime) {
+          this.buffer.shift();
+        }
+        
+        if (this.buffer.length >= 2) {
+          const from = this.buffer[0];
+          const to = this.buffer[1];
+          const total = to.timestamp - from.timestamp;
+          
+          if (total > 0) {
+            const progress = (renderTime - from.timestamp) / total;
+            const t = Math.max(0, Math.min(1, progress));
+            
+            this.x = from.x + (to.x - from.x) * t;
+            this.y = from.y + (to.y - from.y) * t;
+            this.score = to.score;
+          }
+        } else if (this.buffer.length === 1) {
+          this.x = this.buffer[0].x;
+          this.y = this.buffer[0].y;
+          this.score = this.buffer[0].score;
+        }
+      }
+    }
+    
+    function connectToServer() {
+      ws = new WebSocket('ws://localhost:3000');
+      
+      ws.onopen = () => {
+        statusDisplay.textContent = 'Connected! Waiting for players...';
+        console.log('Connected to server');
+      };
+      
+      ws.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        
+        switch (message.type) {
+          case 'connected':
+            localPlayerId = message.playerId;
+            const localPlayer = new InterpolatedEntity(
+              message.playerData.id,
+              message.playerData.x,
+              message.playerData.y,
+              message.playerData.score
+            );
+            players.set(message.playerId, localPlayer);
+            statusDisplay.textContent = 'Connected! You are ' + localPlayerId;
+            updatePlayerCount();
+            break;
+            
+          case 'existingPlayers':
+            message.players.forEach(p => {
+              if (!players.has(p.id)) {
+                players.set(p.id, new InterpolatedEntity(p.id, p.x, p.y, p.score));
+              }
+            });
+            updatePlayerCount();
+            break;
+            
+          case 'playerJoined':
+            if (!players.has(message.player.id)) {
+              players.set(message.player.id, new InterpolatedEntity(
+                message.player.id,
+                message.player.x,
+                message.player.y,
+                message.player.score
+              ));
+              updatePlayerCount();
+            }
+            break;
+            
+          case 'playerLeft':
+            players.delete(message.playerId);
+            updatePlayerCount();
+            break;
+            
+          case 'gameStarted':
+            gameStarted = true;
+            statusDisplay.textContent = '🎮 Game Started! Collect coins!';
+            break;
+            
+          case 'stateUpdate':
+            const now = Date.now();
+            message.players.forEach(p => {
+              if (players.has(p.id)) {
+                players.get(p.id).addSnapshot(p.x, p.y, p.score, now);
+                
+                if (p.id === localPlayerId) {
+                  scoreDisplay.textContent = p.score;
+                }
+              }
+            });
+            coins = message.coins;
+            break;
+            
+          case 'coinSpawned':
+            coins.push(message.coin);
+            break;
+            
+          case 'coinCollected':
+            coins = coins.filter(c => c.id !== message.coinId);
+            if (message.playerId === localPlayerId) {
+              scoreDisplay.textContent = message.newScore;
+            }
+            break;
+        }
+      };
+      
+      ws.onerror = (error) => {
+        console.error('WebSocket error:', error);
+        statusDisplay.textContent = 'Connection error!';
+      };
+      
+      ws.onclose = () => {
+        statusDisplay.textContent = 'Disconnected from server';
+        console.log('Disconnected from server');
+      };
+    }
+    
+    function updatePlayerCount() {
+      playerCountDisplay.textContent = players.size;
+    }
+    
+    function sendInput() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      
+      const currentInput = JSON.stringify(keys);
+      if (currentInput !== lastSentInput) {
+        ws.send(JSON.stringify({
+          type: 'input',
+          input: keys
+        }));
+        lastSentInput = currentInput;
+      }
+    }
+    
+    function render() {
+      ctx.fillStyle = '#2c3e50';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      
+      ctx.strokeStyle = '#34495e';
+      ctx.lineWidth = 1;
+      for (let i = 0; i < canvas.width; i += 40) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i, canvas.height);
+        ctx.stroke();
+      }
+      for (let i = 0; i < canvas.height; i += 40) {
+        ctx.beginPath();
+        ctx.moveTo(0, i);
+        ctx.lineTo(canvas.width, i);
+        ctx.stroke();
+      }
+      
+      coins.forEach(coin => {
+        ctx.fillStyle = '#ffd700';
+        ctx.beginPath();
+        ctx.arc(coin.x, coin.y, COIN_SIZE / 2, 0, Math.PI * 2);
+        ctx.fill();
+        
+        ctx.strokeStyle = '#ffed4e';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        
+        ctx.fillStyle = '#ff8c00';
+        ctx.font = 'bold 16px Arial';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('$', coin.x, coin.y);
+      });
+      
+      const now = Date.now();
+      players.forEach(player => {
+        player.interpolate(now);
+        
+        const isLocal = player.id === localPlayerId;
+        const color = getPlayerColor(player.id);
+        
+        ctx.fillStyle = color;
+        ctx.fillRect(
+          player.x - PLAYER_SIZE / 2,
+          player.y - PLAYER_SIZE / 2,
+          PLAYER_SIZE,
+          PLAYER_SIZE
+        );
+        
+        if (isLocal) {
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(
+            player.x - PLAYER_SIZE / 2 - 2,
+            player.y - PLAYER_SIZE / 2 - 2,
+            PLAYER_SIZE + 4,
+            PLAYER_SIZE + 4
+          );
+        }
+        
+        ctx.fillStyle = 'white';
+        ctx.font = 'bold 12px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          isLocal ? 'YOU' : 'P' + player.id.slice(-3),
+          player.x,
+          player.y - PLAYER_SIZE / 2 - 10
+        );
+        
+        ctx.fillText(
+          `⭐ ${player.score}`,
+          player.x,
+          player.y + PLAYER_SIZE / 2 + 15
+        );
+      });
+    }
+    
+    function gameLoop() {
+      sendInput();
+      render();
+      requestAnimationFrame(gameLoop);
+    }
+    
+    window.addEventListener('keydown', (e) => {
+      switch (e.key) {
+        case 'ArrowUp':
+        case 'w':
+        case 'W':
+          keys.up = true;
+          e.preventDefault();
+          break;
+        case 'ArrowDown':
+        case 's':
+        case 'S':
+          keys.down = true;
+          e.preventDefault();
+          break;
+        case 'ArrowLeft':
+        case 'a':
+        case 'A':
+          keys.left = true;
+          e.preventDefault();
+          break;
+        case 'ArrowRight':
+        case 'd':
+        case 'D':
+          keys.right = true;
+          e.preventDefault();
+          break;
+      }
+    });
+    
+    window.addEventListener('keyup', (e) => {
+      switch (e.key) {
+        case 'ArrowUp':
+        case 'w':
+        case 'W':
+          keys.up = false;
+          break;
+        case 'ArrowDown':
+        case 's':
+        case 'S':
+          keys.down = false;
+          break;
+        case 'ArrowLeft':
+        case 'a':
+        case 'A':
+          keys.left = false;
+          break;
+        case 'ArrowRight':
+        case 'd':
+        case 'D':
+          keys.right = false;
+          break;
+      }
+    });
+    
+    connectToServer();
+    gameLoop();
+  </script>
+</body>
+</html>
